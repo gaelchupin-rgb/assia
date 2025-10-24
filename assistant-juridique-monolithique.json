@@ -1,0 +1,1305 @@
+{
+  "name": "Assistant Juridique Monolithique",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "telegram-trigger-001",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -100,
+        300
+      ],
+      "webhookId": "auto-generated",
+      "credentials": {
+        "telegramApi": {
+          "id": "1",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 2: EXTRACTION CLIENT ID ET INTENT\n\nconst telegramData = $input.item.json;\nconst message = telegramData.message;\n\n// Extract user info\nconst userId = message.from.id;\nconst userName = message.from.username || `${message.from.first_name} ${message.from.last_name || ''}`;\nconst messageText = message.text || '';\nconst chatId = message.chat.id;\n\n// Simple intent detection\nlet intent = 'general';\nif (messageText.toLowerCase().includes('email')) intent = 'email';\nif (messageText.toLowerCase().includes('juridique') || messageText.toLowerCase().includes('jurisprudence')) intent = 'legal';\nif (messageText.toLowerCase().includes('client') || messageText.toLowerCase().includes('dossier')) intent = 'crm';\nif (messageText.toLowerCase().includes('rédige') || messageText.toLowerCase().includes('document')) intent = 'writing';\n\nreturn {\n  clientId: userId.toString(),\n  chatId: chatId,\n  userName: userName,\n  userMessage: messageText,\n  intent: intent,\n  timestamp: new Date().toISOString(),\n  raw: telegramData\n};"
+      },
+      "id": "extract-client-002",
+      "name": "Extract Client",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Load client profile and context\nWITH client_data AS (\n  SELECT \n    id,\n    nom,\n    prenom,\n    email,\n    type_client,\n    status,\n    metadata\n  FROM clients\n  WHERE telegram_id = $1\n  LIMIT 1\n),\nrecent_history AS (\n  SELECT \n    role,\n    content,\n    created_at\n  FROM conversation_history\n  WHERE client_id = (SELECT id FROM client_data)\n  ORDER BY created_at DESC\n  LIMIT 10\n),\npending_actions AS (\n  SELECT \n    action_type,\n    description,\n    due_date,\n    priority\n  FROM pending_actions\n  WHERE client_id = (SELECT id FROM client_data)\n    AND status = 'pending'\n  ORDER BY priority DESC, due_date ASC\n)\nSELECT \n  json_build_object(\n    'profile', (SELECT row_to_json(client_data.*) FROM client_data),\n    'history', (SELECT json_agg(row_to_json(recent_history.*)) FROM recent_history),\n    'pendingActions', (SELECT json_agg(row_to_json(pending_actions.*)) FROM pending_actions)\n  ) as context;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "telegramId",
+              "value": "={{ $json.clientId }}"
+            }
+          ]
+        }
+      },
+      "id": "load-context-003",
+      "name": "Load Context PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        340,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "key": "=conversation:{{ $('Extract Client').item.json.clientId }}",
+        "options": {}
+      },
+      "id": "redis-check-cache-004",
+      "name": "Redis Check Cache",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        340,
+        480
+      ],
+      "credentials": {
+        "redis": {
+          "id": "3",
+          "name": "Redis Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 4: LANGGRAPH ORCHESTRATOR - LE CERVEAU CENTRAL\n\n// 1. RÉCUPÉRATION DU CONTEXTE\nconst clientData = $('Extract Client').item.json;\nconst dbContext = $('Load Context PostgreSQL').item.json.context || {};\nconst cachedData = $('Redis Check Cache').item?.json || null;\n\nconst clientId = clientData.clientId;\nconst userMessage = clientData.userMessage;\nconst intent = clientData.intent;\n\n// 2. ANALYSE INTELLIGENTE DE LA REQUÊTE\nconst needsEmail = userMessage.toLowerCase().includes('email') || \n                   userMessage.toLowerCase().includes('message') ||\n                   userMessage.toLowerCase().includes('courrier');\n\nconst needsLegal = userMessage.toLowerCase().includes('juridique') ||\n                   userMessage.toLowerCase().includes('jurisprudence') ||\n                   userMessage.toLowerCase().includes('article') ||\n                   userMessage.toLowerCase().includes('clause') ||\n                   userMessage.toLowerCase().includes('loi');\n\nconst needsCRM = userMessage.toLowerCase().includes('client') ||\n                 userMessage.toLowerCase().includes('dossier') ||\n                 userMessage.toLowerCase().includes('historique') ||\n                 userMessage.toLowerCase().includes('statut');\n\nconst needsWriting = userMessage.toLowerCase().includes('rédige') ||\n                     userMessage.toLowerCase().includes('écris') ||\n                     userMessage.toLowerCase().includes('contrat') ||\n                     userMessage.toLowerCase().includes('lettre') ||\n                     userMessage.toLowerCase().includes('document');\n\n// 3. EXTRACTION DES PARAMÈTRES\nlet emailFilters = 'last 7 days';\nif (userMessage.includes('urgent')) emailFilters += ', urgent';\nif (userMessage.includes('aujourd\\'hui')) emailFilters = 'today';\n\nlet legalQuery = userMessage;\nconst legalKeywords = ['clause', 'article', 'jurisprudence', 'code civil', 'code du travail'];\nlegalKeywords.forEach(keyword => {\n  const regex = new RegExp(`${keyword}[\\\\s\\\\w\\\\-]+`, 'gi');\n  const match = userMessage.match(regex);\n  if (match) legalQuery = match[0];\n});\n\n// 4. DÉCISION DE ROUTING\nconst routing = {\n  agents: [],\n  priority: 'medium',\n  needsApproval: false,\n  reasoning: '',\n  parameters: {}\n};\n\nif (needsEmail) {\n  routing.agents.push('email_agent');\n  routing.parameters.email_filters = emailFilters;\n  routing.parameters.email_action = userMessage.includes('envoie') ? 'send' : 'read';\n}\n\nif (needsLegal) {\n  routing.agents.push('legal_agent');\n  routing.parameters.legal_query = legalQuery;\n  routing.parameters.legal_sources = ['rag', 'legifrance', 'doctrine'];\n}\n\nif (needsCRM) {\n  routing.agents.push('crm_agent');\n  routing.parameters.crm_action = 'update_timeline';\n}\n\nif (needsWriting) {\n  routing.agents.push('writing_agent');\n  routing.parameters.document_type = userMessage.includes('contrat') ? 'contract' : 'letter';\n  routing.parameters.document_template = 'standard';\n}\n\n// Si aucun agent spécifique, activer CRM par défaut pour logger\nif (routing.agents.length === 0) {\n  routing.agents.push('crm_agent');\n  routing.parameters.crm_action = 'log_only';\n}\n\n// Priorité basée sur mots-clés\nif (userMessage.includes('urgent') || userMessage.includes('immédiat')) {\n  routing.priority = 'high';\n}\n\n// Reasoning\nrouting.reasoning = `Detected intent: ${intent}. Activating ${routing.agents.length} agent(s): ${routing.agents.join(', ')}. Priority: ${routing.priority}.`;\n\n// 5. RETOUR AVEC INSTRUCTIONS DE ROUTING\nreturn {\n  routing: routing,\n  activeBranches: {\n    email: routing.agents.includes('email_agent'),\n    legal: routing.agents.includes('legal_agent'),\n    crm: routing.agents.includes('crm_agent'),\n    writing: routing.agents.includes('writing_agent')\n  },\n  clientId: clientId,\n  chatId: clientData.chatId,\n  userName: clientData.userName,\n  userMessage: userMessage,\n  clientProfile: dbContext.profile || {},\n  conversationHistory: dbContext.history || [],\n  pendingActions: dbContext.pendingActions || [],\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "langgraph-orchestrator-005",
+      "name": "LangGraph Orchestrator",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.activeBranches.email }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "switch-email-006",
+      "name": "Switch Email",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        780,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 20,
+        "options": {
+          "q": "={{ $('LangGraph Orchestrator').item.json.routing.parameters.email_filters }}",
+          "labelIds": []
+        }
+      },
+      "id": "gmail-search-007",
+      "name": "Gmail Search",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1000,
+        140
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "4",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "loop-emails-008",
+      "name": "Loop Emails",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1220,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Analyse cet email et classe-le selon ces critères:\n\n**Email:**\nDe: {{ $json.from }}\nSujet: {{ $json.subject }}\nDate: {{ $json.date }}\nContenu: {{ $json.snippet }}\n\n**Classification requise:**\n1. Urgence (urgent/normal/low)\n2. Catégorie (juridique/commercial/admin/autre)\n3. Nécessite réponse (oui/non)\n4. Résumé en une phrase\n5. Action suggérée\n\nRéponds en JSON strict:\n```json\n{\n  \"urgency\": \"urgent\",\n  \"category\": \"juridique\",\n  \"needsResponse\": true,\n  \"summary\": \"Demande d'analyse de clause résolutoire\",\n  \"suggestedAction\": \"Analyser le contrat et rédiger un avis\"\n}\n```",
+        "options": {
+          "systemMessage": "Tu es un assistant de classification d'emails pour cabinet juridique. Sois précis et concis."
+        }
+      },
+      "id": "ai-classify-email-009",
+      "name": "AI Classify Email",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        1440,
+        140
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "5",
+          "name": "OpenAI Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Save classified email\nINSERT INTO emails (\n  client_id,\n  gmail_id,\n  sender,\n  subject,\n  received_at,\n  snippet,\n  urgency,\n  category,\n  needs_response,\n  summary,\n  suggested_action,\n  processed_at\n) VALUES (\n  (SELECT id FROM clients WHERE telegram_id = $1),\n  $2,\n  $3,\n  $4,\n  $5,\n  $6,\n  $7,\n  $8,\n  $9,\n  $10,\n  $11,\n  NOW()\n)\nON CONFLICT (gmail_id) DO UPDATE SET\n  urgency = EXCLUDED.urgency,\n  category = EXCLUDED.category,\n  summary = EXCLUDED.summary,\n  processed_at = NOW()\nRETURNING id;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clientId",
+              "value": "={{ $('LangGraph Orchestrator').item.json.clientId }}"
+            },
+            {
+              "name": "gmailId",
+              "value": "={{ $json.id }}"
+            },
+            {
+              "name": "sender",
+              "value": "={{ $json.from }}"
+            },
+            {
+              "name": "subject",
+              "value": "={{ $json.subject }}"
+            },
+            {
+              "name": "receivedAt",
+              "value": "={{ $json.date }}"
+            },
+            {
+              "name": "snippet",
+              "value": "={{ $json.snippet }}"
+            },
+            {
+              "name": "urgency",
+              "value": "={{ JSON.parse($json.output).urgency }}"
+            },
+            {
+              "name": "category",
+              "value": "={{ JSON.parse($json.output).category }}"
+            },
+            {
+              "name": "needsResponse",
+              "value": "={{ JSON.parse($json.output).needsResponse }}"
+            },
+            {
+              "name": "summary",
+              "value": "={{ JSON.parse($json.output).summary }}"
+            },
+            {
+              "name": "suggestedAction",
+              "value": "={{ JSON.parse($json.output).suggestedAction }}"
+            }
+          ]
+        }
+      },
+      "id": "postgresql-save-emails-010",
+      "name": "PostgreSQL Save Emails",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1660,
+        140
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 10: SUMMARIZE EMAILS\n\nconst allEmails = $input.all();\n\nconst emailsByUrgency = {\n  urgent: [],\n  normal: [],\n  low: []\n};\n\nallEmails.forEach(item => {\n  const classification = JSON.parse(item.json.output);\n  const email = {\n    from: item.json.from,\n    subject: item.json.subject,\n    summary: classification.summary,\n    action: classification.suggestedAction,\n    date: item.json.date\n  };\n  \n  emailsByUrgency[classification.urgency].push(email);\n});\n\nconst summary = {\n  total: allEmails.length,\n  urgent: emailsByUrgency.urgent.length,\n  normal: emailsByUrgency.normal.length,\n  low: emailsByUrgency.low.length,\n  details: emailsByUrgency,\n  timestamp: new Date().toISOString()\n};\n\nreturn summary;"
+      },
+      "id": "code-summarize-emails-011",
+      "name": "Code Summarize Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "manualFields": {
+          "fields": [
+            {
+              "name": "email_results",
+              "value": "={{ $json }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-email-results-012",
+      "name": "Set Email Results",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2100,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.activeBranches.legal }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "switch-legal-013",
+      "name": "Switch Legal",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        780,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:8000/rag/query",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"query\": \"{{ $('LangGraph Orchestrator').item.json.routing.parameters.legal_query }}\",\n  \"top_k\": 5,\n  \"filters\": {\n    \"source\": [\"jurisprudence\", \"doctrine\"]\n  }\n}",
+        "options": {}
+      },
+      "id": "http-rag-query-014",
+      "name": "HTTP RAG Query",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.legifrance.gouv.fr/search/juri",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"q\": \"{{ $('LangGraph Orchestrator').item.json.routing.parameters.legal_query }}\",\n  \"type\": \"jurisprudence\",\n  \"size\": 10\n}",
+        "options": {}
+      },
+      "id": "http-legifrance-015",
+      "name": "HTTP Legifrance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        320
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6",
+          "name": "Legifrance API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.doctrine.fr/v1/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"q\": \"{{ $('LangGraph Orchestrator').item.json.routing.parameters.legal_query }}\",\n  \"types\": [\"jurisprudence\", \"article\"],\n  \"limit\": 5\n}",
+        "options": {}
+      },
+      "id": "http-doctrine-016",
+      "name": "HTTP Doctrine",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        320
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "7",
+          "name": "Doctrine API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Tu es un juriste expert. Analyse les résultats de recherche juridique suivants et synthétise-les.\n\n**Requête originale:** {{ $('LangGraph Orchestrator').item.json.routing.parameters.legal_query }}\n\n**Résultats RAG (base de connaissances interne):**\n{{ JSON.stringify($('HTTP RAG Query').item.json.results, null, 2) }}\n\n**Résultats Légifrance:**\n{{ JSON.stringify($('HTTP Legifrance').item.json.results, null, 2) }}\n\n**Résultats Doctrine:**\n{{ JSON.stringify($('HTTP Doctrine').item.json.results, null, 2) }}\n\n**Tâches:**\n1. Synthétise les informations pertinentes\n2. Identifie les articles de loi applicables\n3. Liste les jurisprudences clés avec dates et juridictions\n4. Résume la position doctrinale majoritaire\n5. Fournis une recommandation pratique\n6. Liste toutes les sources avec références exactes\n\nRéponds en JSON strict:\n```json\n{\n  \"synthesis\": \"Synthèse claire et structurée\",\n  \"applicableLaws\": [\n    {\"code\": \"Code civil\", \"article\": \"1184\", \"text\": \"texte...\"}\n  ],\n  \"jurisprudence\": [\n    {\"court\": \"Cour de cassation\", \"date\": \"2023-01-15\", \"reference\": \"Cass. Civ. 1, n°21-12345\", \"principle\": \"principe dégagé\"}\n  ],\n  \"doctrine\": \"Position majoritaire de la doctrine\",\n  \"recommendation\": \"Recommandation pratique pour le client\",\n  \"sources\": [\n    {\"type\": \"jurisprudence\", \"reference\": \"Cass. Civ. 1, n°21-12345\", \"url\": \"https://...\"}\n  ]\n}\n```",
+        "options": {
+          "systemMessage": "Tu es un juriste expert spécialisé dans l'analyse de sources juridiques multiples. Sois précis, cite tes sources, et structure clairement ton analyse."
+        }
+      },
+      "id": "ai-legal-analysis-017",
+      "name": "AI Legal Analysis",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        1660,
+        320
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "5",
+          "name": "OpenAI Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 17: EXTRACT CITATIONS\n\nconst analysis = JSON.parse($input.item.json.output);\n\nconst citations = {\n  synthesis: analysis.synthesis,\n  laws: analysis.applicableLaws || [],\n  jurisprudence: analysis.jurisprudence || [],\n  doctrine: analysis.doctrine,\n  recommendation: analysis.recommendation,\n  sources: analysis.sources || [],\n  query: $('LangGraph Orchestrator').item.json.routing.parameters.legal_query,\n  timestamp: new Date().toISOString(),\n  citationCount: {\n    laws: (analysis.applicableLaws || []).length,\n    jurisprudence: (analysis.jurisprudence || []).length,\n    sources: (analysis.sources || []).length\n  }\n};\n\nreturn citations;"
+      },
+      "id": "code-extract-citations-018",
+      "name": "Code Extract Citations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "manualFields": {
+          "fields": [
+            {
+              "name": "legal_results",
+              "value": "={{ $json }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-legal-results-019",
+      "name": "Set Legal Results",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2100,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.activeBranches.crm }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "switch-crm-020",
+      "name": "Switch CRM",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        780,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get client timeline with all interactions\nWITH client_info AS (\n  SELECT id, nom, prenom, type_client, status, created_at\n  FROM clients\n  WHERE telegram_id = $1\n),\ninteractions AS (\n  SELECT \n    type,\n    description,\n    created_at,\n    metadata\n  FROM interactions\n  WHERE client_id = (SELECT id FROM client_info)\n  ORDER BY created_at DESC\n  LIMIT 20\n),\nemails_count AS (\n  SELECT \n    COUNT(*) as total,\n    COUNT(*) FILTER (WHERE urgency = 'urgent') as urgent,\n    COUNT(*) FILTER (WHERE needs_response = true) as needs_response\n  FROM emails\n  WHERE client_id = (SELECT id FROM client_info)\n),\ndocuments AS (\n  SELECT \n    type,\n    title,\n    created_at,\n    status\n  FROM documents\n  WHERE client_id = (SELECT id FROM client_info)\n  ORDER BY created_at DESC\n  LIMIT 10\n)\nSELECT \n  json_build_object(\n    'client', (SELECT row_to_json(client_info.*) FROM client_info),\n    'timeline', (SELECT json_agg(row_to_json(interactions.*)) FROM interactions),\n    'emailsStats', (SELECT row_to_json(emails_count.*) FROM emails_count),\n    'recentDocs', (SELECT json_agg(row_to_json(documents.*)) FROM documents)\n  ) as timeline_data;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clientId",
+              "value": "={{ $('LangGraph Orchestrator').item.json.clientId }}"
+            }
+          ]
+        }
+      },
+      "id": "postgresql-get-timeline-021",
+      "name": "PostgreSQL Get Timeline",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1000,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 22: COMPUTE CRM METRICS\n\nconst timelineData = $input.item.json.timeline_data;\nconst orchestrator = $('LangGraph Orchestrator').item.json;\n\nconst client = timelineData.client || {};\nconst timeline = timelineData.timeline || [];\nconst emailsStats = timelineData.emailsStats || {};\nconst recentDocs = timelineData.recentDocs || [];\n\n// Compute engagement score\nconst daysSinceCreation = Math.floor((Date.now() - new Date(client.created_at).getTime()) / (1000 * 60 * 60 * 24));\nconst interactionsPerDay = timeline.length / Math.max(daysSinceCreation, 1);\n\nlet engagementScore = 0;\nif (interactionsPerDay > 1) engagementScore = 100;\nelse if (interactionsPerDay > 0.5) engagementScore = 75;\nelse if (interactionsPerDay > 0.2) engagementScore = 50;\nelse engagementScore = 25;\n\n// Compute urgency level\nlet urgencyLevel = 'low';\nif (emailsStats.urgent > 3) urgencyLevel = 'critical';\nelse if (emailsStats.urgent > 0) urgencyLevel = 'high';\nelse if (emailsStats.needs_response > 2) urgencyLevel = 'medium';\n\n// Compute next action\nlet suggestedNextAction = 'Maintenir le suivi régulier';\nif (emailsStats.needs_response > 0) {\n  suggestedNextAction = `Répondre à ${emailsStats.needs_response} email(s) en attente`;\n}\nif (emailsStats.urgent > 0) {\n  suggestedNextAction = `URGENT: Traiter ${emailsStats.urgent} email(s) urgent(s)`;\n}\n\n// Determine new status\nlet newStatus = client.status || 'active';\nif (urgencyLevel === 'critical') newStatus = 'requires_immediate_attention';\nelse if (daysSinceCreation < 7) newStatus = 'new';\nelse if (interactionsPerDay > 0.5) newStatus = 'active';\nelse if (interactionsPerDay < 0.1) newStatus = 'dormant';\n\nconst metrics = {\n  clientId: client.id,\n  clientName: `${client.prenom} ${client.nom}`,\n  status: {\n    current: client.status,\n    new: newStatus,\n    changed: client.status !== newStatus\n  },\n  engagement: {\n    score: engagementScore,\n    interactionsCount: timeline.length,\n    daysSinceCreation: daysSinceCreation,\n    interactionsPerDay: Math.round(interactionsPerDay * 100) / 100\n  },\n  urgency: {\n    level: urgencyLevel,\n    urgentEmails: emailsStats.urgent || 0,\n    emailsNeedingResponse: emailsStats.needs_response || 0\n  },\n  activity: {\n    recentInteractions: timeline.slice(0, 5),\n    recentDocuments: recentDocs.slice(0, 5),\n    totalEmails: emailsStats.total || 0\n  },\n  recommendations: {\n    nextAction: suggestedNextAction,\n    priority: urgencyLevel === 'critical' ? 1 : urgencyLevel === 'high' ? 2 : 3\n  },\n  timestamp: new Date().toISOString()\n};\n\nreturn metrics;"
+      },
+      "id": "code-compute-metrics-022",
+      "name": "Code Compute Metrics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1220,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update client status\nUPDATE clients\nSET \n  status = $2,\n  engagement_score = $3,\n  urgency_level = $4,\n  last_interaction_at = NOW(),\n  updated_at = NOW()\nWHERE telegram_id = $1\nRETURNING id, status, engagement_score, urgency_level;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clientId",
+              "value": "={{ $('LangGraph Orchestrator').item.json.clientId }}"
+            },
+            {
+              "name": "status",
+              "value": "={{ $json.status.new }}"
+            },
+            {
+              "name": "engagementScore",
+              "value": "={{ $json.engagement.score }}"
+            },
+            {
+              "name": "urgencyLevel",
+              "value": "={{ $json.urgency.level }}"
+            }
+          ]
+        }
+      },
+      "id": "postgresql-update-status-023",
+      "name": "PostgreSQL Update Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1440,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Log current interaction\nINSERT INTO interactions (\n  client_id,\n  type,\n  description,\n  source,\n  metadata,\n  created_at\n) VALUES (\n  (SELECT id FROM clients WHERE telegram_id = $1),\n  'telegram_message',\n  $2,\n  'telegram',\n  $3::jsonb,\n  NOW()\n)\nRETURNING id, created_at;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clientId",
+              "value": "={{ $('LangGraph Orchestrator').item.json.clientId }}"
+            },
+            {
+              "name": "description",
+              "value": "={{ $('LangGraph Orchestrator').item.json.userMessage }}"
+            },
+            {
+              "name": "metadata",
+              "value": "={{ JSON.stringify($('LangGraph Orchestrator').item.json.routing) }}"
+            }
+          ]
+        }
+      },
+      "id": "postgresql-log-interaction-024",
+      "name": "PostgreSQL Log Interaction",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1660,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "manualFields": {
+          "fields": [
+            {
+              "name": "crm_results",
+              "value": "={{ $('Code Compute Metrics').item.json }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-crm-results-025",
+      "name": "Set CRM Results",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1880,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.activeBranches.writing }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "switch-writing-026",
+      "name": "Switch Writing",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        780,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 27: PREPARE WRITING CONTEXT\n\nconst orchestrator = $('LangGraph Orchestrator').item.json;\nconst clientProfile = orchestrator.clientProfile || {};\nconst userMessage = orchestrator.userMessage;\nconst documentType = orchestrator.routing.parameters.document_type || 'letter';\n\n// Extract key information from message\nconst context = {\n  client: {\n    nom: clientProfile.nom || 'Client',\n    prenom: clientProfile.prenom || '',\n    email: clientProfile.email || '',\n    type: clientProfile.type_client || 'particulier'\n  },\n  document: {\n    type: documentType,\n    template: orchestrator.routing.parameters.document_template || 'standard',\n    purpose: userMessage\n  },\n  request: userMessage,\n  timestamp: new Date().toISOString()\n};\n\n// Extract specific elements from message\nif (userMessage.includes('destinataire:')) {\n  const match = userMessage.match(/destinataire:\\s*([^,\\n]+)/);\n  if (match) context.recipient = match[1].trim();\n}\n\nif (userMessage.includes('objet:')) {\n  const match = userMessage.match(/objet:\\s*([^,\\n]+)/);\n  if (match) context.subject = match[1].trim();\n}\n\nreturn context;"
+      },
+      "id": "code-prepare-context-027",
+      "name": "Code Prepare Writing Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Tu es un juriste expert en rédaction de documents juridiques.\n\n**Contexte client:**\nNom: {{ $json.client.prenom }} {{ $json.client.nom }}\nType: {{ $json.client.type }}\nEmail: {{ $json.client.email }}\n\n**Type de document:** {{ $json.document.type }}\n**Template:** {{ $json.document.template }}\n**Objet:** {{ $json.subject || 'À déterminer' }}\n**Destinataire:** {{ $json.recipient || 'À déterminer' }}\n\n**Requête complète:**\n{{ $json.request }}\n\n**Instructions:**\n1. Rédige un document professionnel et juridiquement solide\n2. Utilise un ton formel et précis\n3. Structure le document de manière claire (en-tête, corps, conclusion)\n4. Inclus toutes les mentions légales nécessaires\n5. Adapte le style au type de client (particulier/entreprise)\n\n**Format de réponse JSON strict:**\n```json\n{\n  \"title\": \"Titre du document\",\n  \"header\": {\n    \"sender\": \"Informations expéditeur\",\n    \"recipient\": \"Informations destinataire\",\n    \"date\": \"Date\",\n    \"reference\": \"Référence\"\n  },\n  \"subject\": \"Objet du document\",\n  \"body\": \"Corps du document avec paragraphes\",\n  \"conclusion\": \"Formule de politesse et conclusion\",\n  \"signature\": \"Bloc signature\",\n  \"attachments\": [\"Liste des pièces jointes suggérées\"],\n  \"legalMentions\": \"Mentions légales si applicables\"\n}\n```",
+        "options": {
+          "systemMessage": "Tu es un juriste expert spécialisé dans la rédaction de documents juridiques. Sois précis, formel, et respecte les standards de la profession juridique française."
+        }
+      },
+      "id": "ai-draft-document-028",
+      "name": "AI Draft Document",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        1220,
+        680
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "5",
+          "name": "OpenAI Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 29: FORMAT DOCUMENT\n\nconst draft = JSON.parse($input.item.json.output);\nconst context = $('Code Prepare Writing Context').item.json;\n\n// Create formatted document\nconst formattedDocument = {\n  metadata: {\n    title: draft.title,\n    type: context.document.type,\n    client: `${context.client.prenom} ${context.client.nom}`,\n    createdAt: new Date().toISOString(),\n    reference: draft.header.reference || `REF-${Date.now()}`\n  },\n  content: {\n    header: draft.header,\n    subject: draft.subject,\n    body: draft.body,\n    conclusion: draft.conclusion,\n    signature: draft.signature,\n    attachments: draft.attachments || [],\n    legalMentions: draft.legalMentions || ''\n  },\n  // Generate plain text version\n  plainText: `\n${draft.header.sender}\n${draft.header.recipient}\n\nDate: ${draft.header.date}\nRéférence: ${draft.header.reference}\n\nObjet: ${draft.subject}\n\n${draft.body}\n\n${draft.conclusion}\n\n${draft.signature}\n\n${draft.attachments.length > 0 ? 'Pièces jointes:\\n- ' + draft.attachments.join('\\n- ') : ''}\n\n${draft.legalMentions}\n`.trim(),\n  // Generate markdown version for Telegram\n  markdown: `\n**${draft.title}**\n\n📄 *${draft.subject}*\n\n━━━━━━━━━━━━━━━━\n\n${draft.body}\n\n━━━━━━━━━━━━━━━━\n\n${draft.conclusion}\n\n${draft.signature}\n\n${draft.attachments.length > 0 ? '📎 **Pièces jointes suggérées:**\\n' + draft.attachments.map(a => `• ${a}`).join('\\n') : ''}\n`.trim(),\n  timestamp: new Date().toISOString()\n};\n\nreturn formattedDocument;"
+      },
+      "id": "code-format-document-029",
+      "name": "Code Format Document",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "manualFields": {
+          "fields": [
+            {
+              "name": "writing_results",
+              "value": "={{ $json }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-writing-results-030",
+      "name": "Set Writing Results",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1660,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "merge-all-results-031",
+      "name": "Merge All Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        2320,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Tu es l'assistant juridique final qui synthétise tous les résultats pour le client.\n\n**Client:** {{ $('LangGraph Orchestrator').item.json.userName }}\n**Demande originale:** {{ $('LangGraph Orchestrator').item.json.userMessage }}\n\n**Résultats des agents:**\n\n{% if $('Set Email Results').item.json.email_results %}\n**📧 EMAILS:**\nTotal: {{ $('Set Email Results').item.json.email_results.total }}\nUrgents: {{ $('Set Email Results').item.json.email_results.urgent }}\nNormaux: {{ $('Set Email Results').item.json.email_results.normal }}\n\nDétails urgents:\n{{ JSON.stringify($('Set Email Results').item.json.email_results.details.urgent, null, 2) }}\n{% endif %}\n\n{% if $('Set Legal Results').item.json.legal_results %}\n**⚖️ ANALYSE JURIDIQUE:**\nSynthèse: {{ $('Set Legal Results').item.json.legal_results.synthesis }}\n\nArticles applicables: {{ $('Set Legal Results').item.json.legal_results.citationCount.laws }}\nJurisprudences: {{ $('Set Legal Results').item.json.legal_results.citationCount.jurisprudence }}\n\nRecommandation: {{ $('Set Legal Results').item.json.legal_results.recommendation }}\n{% endif %}\n\n{% if $('Set CRM Results').item.json.crm_results %}\n**👤 ÉTAT DU DOSSIER:**\nStatut: {{ $('Set CRM Results').item.json.crm_results.status.new }}\nScore engagement: {{ $('Set CRM Results').item.json.crm_results.engagement.score }}/100\nNiveau urgence: {{ $('Set CRM Results').item.json.crm_results.urgency.level }}\n\nAction suggérée: {{ $('Set CRM Results').item.json.crm_results.recommendations.nextAction }}\n{% endif %}\n\n{% if $('Set Writing Results').item.json.writing_results %}\n**✍️ DOCUMENT RÉDIGÉ:**\n{{ $('Set Writing Results').item.json.writing_results.markdown }}\n{% endif %}\n\n**Ta tâche:**\n1. Crée une réponse synthétique et claire\n2. Mets en avant les points les plus importants\n3. Structure la réponse de manière lisible pour Telegram\n4. Ajoute des émojis pour la clarté (📧 ⚖️ 👤 ✍️ ✅ ⚠️ 🔴)\n5. Propose des actions concrètes si pertinent\n6. Garde un ton professionnel mais accessible\n\nRéponds en Markdown optimisé pour Telegram (gras, italique, listes, émojis).",
+        "options": {
+          "systemMessage": "Tu es l'assistant juridique final qui doit créer une réponse synthétique, claire et actionnable pour le client. Utilise un ton professionnel mais chaleureux. Structure bien ta réponse avec des sections claires."
+        }
+      },
+      "id": "ai-final-synthesis-032",
+      "name": "AI Final Synthesis",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        2540,
+        380
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "5",
+          "name": "OpenAI Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE 33: FORMAT FINAL RESPONSE FOR TELEGRAM\n\nconst synthesis = $input.item.json.output;\nconst orchestrator = $('LangGraph Orchestrator').item.json;\n\n// Get all results\nconst emailResults = $('Set Email Results').first()?.json?.email_results;\nconst legalResults = $('Set Legal Results').first()?.json?.legal_results;\nconst crmResults = $('Set CRM Results').first()?.json?.crm_results;\nconst writingResults = $('Set Writing Results').first()?.json?.writing_results;\n\n// Create inline keyboard for actions\nconst inlineKeyboard = [];\n\nif (emailResults && emailResults.urgent > 0) {\n  inlineKeyboard.push([{\n    text: `📧 Voir ${emailResults.urgent} email(s) urgent(s)`,\n    callback_data: 'view_urgent_emails'\n  }]);\n}\n\nif (legalResults) {\n  inlineKeyboard.push([{\n    text: '⚖️ Voir sources juridiques complètes',\n    callback_data: 'view_legal_sources'\n  }]);\n}\n\nif (writingResults) {\n  inlineKeyboard.push([{\n    text: '✍️ Télécharger le document',\n    callback_data: 'download_document'\n  }]);\n}\n\ninlineKeyboard.push([\n  { text: '🔄 Nouvelle requête', callback_data: 'new_request' },\n  { text: '📊 Tableau de bord', callback_data: 'dashboard' }\n]);\n\n// Format final message\nconst finalMessage = {\n  chatId: orchestrator.chatId,\n  text: synthesis,\n  parseMode: 'Markdown',\n  inlineKeyboard: inlineKeyboard,\n  metadata: {\n    requestId: Date.now(),\n    processingTime: new Date().toISOString(),\n    agentsUsed: orchestrator.routing.agents,\n    resultsCount: {\n      emails: emailResults?.total || 0,\n      legalSources: legalResults?.citationCount?.sources || 0,\n      crmUpdates: crmResults ? 1 : 0,\n      documents: writingResults ? 1 : 0\n    }\n  }\n};\n\nreturn finalMessage;"
+      },
+      "id": "code-format-response-033",
+      "name": "Code Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2760,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.text }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": "={{ $json.inlineKeyboard }}"
+        },
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "telegram-send-034",
+      "name": "Telegram Send Message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2980,
+        380
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "1",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Save complete conversation context\nINSERT INTO conversation_history (\n  client_id,\n  role,\n  content,\n  metadata,\n  created_at\n) VALUES \n(\n  (SELECT id FROM clients WHERE telegram_id = $1),\n  'user',\n  $2,\n  $3::jsonb,\n  NOW()\n),\n(\n  (SELECT id FROM clients WHERE telegram_id = $1),\n  'assistant',\n  $4,\n  $5::jsonb,\n  NOW()\n)\nRETURNING id;",
+        "options": {},
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clientId",
+              "value": "={{ $('LangGraph Orchestrator').item.json.clientId }}"
+            },
+            {
+              "name": "userMessage",
+              "value": "={{ $('LangGraph Orchestrator').item.json.userMessage }}"
+            },
+            {
+              "name": "userMetadata",
+              "value": "={{ JSON.stringify({ timestamp: $('LangGraph Orchestrator').item.json.timestamp, intent: $('LangGraph Orchestrator').item.json.routing.reasoning }) }}"
+            },
+            {
+              "name": "assistantMessage",
+              "value": "={{ $('AI Final Synthesis').item.json.output }}"
+            },
+            {
+              "name": "assistantMetadata",
+              "value": "={{ JSON.stringify($json.metadata) }}"
+            }
+          ]
+        }
+      },
+      "id": "postgresql-save-conversation-035",
+      "name": "PostgreSQL Save Conversation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        3200,
+        380
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "2",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "=conversation:{{ $('LangGraph Orchestrator').item.json.clientId }}",
+        "value": "={{ JSON.stringify({ lastMessage: $('AI Final Synthesis').item.json.output, timestamp: Date.now(), context: $json.metadata }) }}",
+        "options": {
+          "ttl": 3600
+        }
+      },
+      "id": "redis-update-cache-036",
+      "name": "Redis Update Cache",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        3200,
+        560
+      ],
+      "credentials": {
+        "redis": {
+          "id": "3",
+          "name": "Redis Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract Client",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Client": {
+      "main": [
+        [
+          {
+            "node": "Load Context PostgreSQL",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Redis Check Cache",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Context PostgreSQL": {
+      "main": [
+        [
+          {
+            "node": "LangGraph Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Check Cache": {
+      "main": [
+        [
+          {
+            "node": "LangGraph Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LangGraph Orchestrator": {
+      "main": [
+        [
+          {
+            "node": "Switch Email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Switch Legal",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Switch CRM",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Switch Writing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Email": {
+      "main": [
+        [
+          {
+            "node": "Gmail Search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail Search": {
+      "main": [
+        [
+          {
+            "node": "Loop Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Emails": {
+      "main": [
+        [
+          {
+            "node": "AI Classify Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code Summarize Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Classify Email": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Save Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostgreSQL Save Emails": {
+      "main": [
+        [
+          {
+            "node": "Loop Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Summarize Emails": {
+      "main": [
+        [
+          {
+            "node": "Set Email Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Email Results": {
+      "main": [
+        [
+          {
+            "node": "Merge All Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Legal": {
+      "main": [
+        [
+          {
+            "node": "HTTP RAG Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP RAG Query": {
+      "main": [
+        [
+          {
+            "node": "HTTP Legifrance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Legifrance": {
+      "main": [
+        [
+          {
+            "node": "HTTP Doctrine",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Doctrine": {
+      "main": [
+        [
+          {
+            "node": "AI Legal Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Legal Analysis": {
+      "main": [
+        [
+          {
+            "node": "Code Extract Citations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Extract Citations": {
+      "main": [
+        [
+          {
+            "node": "Set Legal Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Legal Results": {
+      "main": [
+        [
+          {
+            "node": "Merge All Results",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Switch CRM": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Get Timeline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostgreSQL Get Timeline": {
+      "main": [
+        [
+          {
+            "node": "Code Compute Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Compute Metrics": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Update Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostgreSQL Update Status": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Log Interaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostgreSQL Log Interaction": {
+      "main": [
+        [
+          {
+            "node": "Set CRM Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set CRM Results": {
+      "main": [
+        [
+          {
+            "node": "Merge All Results",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Switch Writing": {
+      "main": [
+        [
+          {
+            "node": "Code Prepare Writing Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Prepare Writing Context": {
+      "main": [
+        [
+          {
+            "node": "AI Draft Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Draft Document": {
+      "main": [
+        [
+          {
+            "node": "Code Format Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Format Document": {
+      "main": [
+        [
+          {
+            "node": "Set Writing Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Writing Results": {
+      "main": [
+        [
+          {
+            "node": "Merge All Results",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "Merge All Results": {
+      "main": [
+        [
+          {
+            "node": "AI Final Synthesis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Final Synthesis": {
+      "main": [
+        [
+          {
+            "node": "Code Format Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Format Response": {
+      "main": [
+        [
+          {
+            "node": "Telegram Send Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Send Message": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Save Conversation",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Redis Update Cache",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "id": "legal-assistant",
+      "name": "Assistant Juridique"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2025-10-24T00:00:00.000Z",
+  "versionId": "1"
+}
